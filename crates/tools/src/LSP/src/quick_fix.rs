@@ -160,7 +160,7 @@ pub(crate) fn convert_code_to_kcl_diag_id(code: &NumberOrString) -> Option<Diagn
 mod tests {
     use lsp_types::{
         CodeAction, CodeActionKind, CodeActionOrCommand, Diagnostic, Position, Range, TextEdit,
-        Url, WorkspaceEdit,
+        WorkspaceEdit,
     };
     use proc_macro_crate::bench_test;
     use std::path::PathBuf;
@@ -170,6 +170,7 @@ mod tests {
         compile::{Params, compile_with_params},
         state::KCLVfs,
         to_lsp::kcl_diag_to_lsp_diags_by_file,
+        util::url_from_file_path,
     };
 
     #[test]
@@ -199,7 +200,7 @@ mod tests {
             .flat_map(|diag| kcl_diag_to_lsp_diags_by_file(diag, file))
             .collect::<Vec<Diagnostic>>();
 
-        let uri = Url::from_file_path(file).unwrap();
+        let uri = url_from_file_path(file).unwrap();
         let code_actions = quick_fix(&uri, &diagnostics);
 
         let expected = [
