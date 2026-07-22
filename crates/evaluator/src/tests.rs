@@ -612,10 +612,16 @@ fn test_if_stmt_setters() {
     })
     .unwrap();
     let evaluator = Evaluator::new(&p.program);
-    evaluator.run().unwrap();
+    let (_, yaml) = evaluator.run().unwrap();
+    // `_a` is assigned in both the `if` and `elif` branches, which is a single
+    // conditional override selected by the condition. The two branch writes are
+    // collapsed into one setter anchored at the if statement, so `_a` has two
+    // setters: the base `_a = 1` and the collapsed if. Only the taken branch
+    // (`if True`) applies, so `a == 2` rather than the previously-doubled `3`.
+    assert_eq!(yaml, "a: 2");
     let scopes = evaluator.lazy_scopes.borrow();
     let var_setters = scopes.get(MAIN_PKG).unwrap().setters.get("_a").unwrap();
-    assert_eq!(var_setters.len(), 3);
+    assert_eq!(var_setters.len(), 2);
 }
 
 #[test]
@@ -877,4 +883,222 @@ sum = testing.add(1, 1)
     .unwrap();
     let evaluator = Evaluator::new_with_runtime_ctx(&p.program, context_with_plugin());
     insta::assert_snapshot!(format!("{}", evaluator.run().unwrap().1));
+}
+
+// Regression tests for the if-clause / conditional-mutation bug cluster.
+//
+// These bugs shared one root cause in the lazy evaluator: a variable assigned
+// in both branches of an if/else (directly or via a nested if) was emitted as
+// two independent branch setters. During order-independent backtracking both
+// setters ran, so the if-branch mutation flipped the else condition and both
+// branches applied; for nested ifs, a setter whose branch was not taken also
+// overran its stop marker into later statements. The fix collapses both-branch
+// writes into a single setter anchored at the if statement, evaluated once.
+
+/// https://github.com/kcl-lang/kcl/issues/1910
+/// A variable mutated in both branches of an if/else must apply exactly one
+/// branch, not accumulate both.
+#[test]
+fn test_issue_1910_if_else_mutation_counter() {
+    let (_, yaml) = run_code(
+        r#"_counter = 0
+if _counter == 0:
+    _counter += 1
+else:
+    _counter += 1
+counter = _counter
+"#,
+    );
+    assert_eq!(yaml, "counter: 1");
+}
+
+/// https://github.com/kcl-lang/kcl/issues/1910 (example 6)
+/// A nested if whose inner condition depends on a variable assigned in both
+/// inner branches must not duplicate the item appended in the outer branch.
+#[test]
+fn test_issue_1910_nested_if_no_duplicate_items() {
+    let (_, yaml) = run_code(
+        r#"_items = []
+if True:
+    if True:
+        _foo = [1, 2, 3]
+    else:
+        _foo = []
+    if len(_foo) > 0:
+        _items += [{kind = "One_of_this_kind"}]
+_items += [{kind = "LastItem"}]
+count = len([i for i in _items if i.kind == "One_of_this_kind"])
+"#,
+    );
+    assert_eq!(yaml, "count: 1");
+}
+
+/// https://github.com/kcl-lang/kcl/issues/1918
+/// An element appended after a `False` if-branch must not be rendered twice
+/// when it calls a function.
+#[test]
+fn test_issue_1918_element_after_if_not_duplicated() {
+    let (_, yaml) = run_code(
+        r#"_items = []
+functionTest = lambda -> str {
+    "value"
+}
+_items += [{name = "A"}]
+if False:
+    _items += [{name = "B"}]
+_items += [{name = "C", key = functionTest()}]
+items = _items
+"#,
+    );
+    assert_eq!(
+        yaml,
+        r#"items:
+- name: A
+- name: C
+  key: value"#
+    );
+}
+
+/// https://github.com/kcl-lang/kcl/issues/1837
+/// A top-level if wrapping nested ifs (one assigning in both branches) must not
+/// panic or leave later reads as Undefined.
+#[test]
+fn test_issue_1837_nested_if_no_panic() {
+    let (_, yaml) = run_code(
+        r#"options = {}
+if "a" == "a":
+    _extra_resource = options?.extraResources
+    if _extra_resource:
+        _env_from_extra = [{"hello": "bonjour"}]
+    _deploy_manifest = {
+        env = _env_from_extra
+    }
+    if "s" != "s":
+        _items = ["a"]
+    else:
+        _items = ["b"]
+    picked = _items
+final = "done"
+"#,
+    );
+    assert_eq!(
+        yaml,
+        r#"options: {}
+picked:
+- b
+final: done"#
+    );
+}
+
+/// https://github.com/kcl-lang/kcl/issues/1835
+/// A mutable variable set in an if/elif inside a mixin must retain its value
+/// (not be unset) when the schema reads it.
+#[test]
+fn test_issue_1835_if_elif_mixin_keeps_value() {
+    let (_, yaml) = run_code(
+        r#"mixin OneCondMixin:
+    _a: [str] = []
+    _a += ["text1"]
+    if mod == "m":
+        _a += ["text2"]
+
+mixin TwoCondMixin:
+    _a: [str] = []
+    _a += ["text1"]
+    if mod == "m":
+        _a += ["text2"]
+    elif mod == "n":
+        _a += ["text3"]
+
+schema OneCondSchema:
+    mixin [OneCondMixin]
+    mod: str
+    a: [str] = _a or ["dummy"]
+
+schema TwoCondSchema:
+    mixin [TwoCondMixin]
+    mod: str
+    a: [str] = _a or ["dummy"]
+
+ocs = OneCondSchema { mod = "m" }
+tcs = TwoCondSchema { mod = "m" }
+"#,
+    );
+    assert_eq!(
+        yaml,
+        r#"ocs:
+  mod: m
+  a:
+  - text1
+  - text2
+tcs:
+  mod: m
+  a:
+  - text1
+  - text2"#
+    );
+}
+
+/// https://github.com/kcl-lang/kcl/issues/1833
+/// An if-section that assigns a variable read afterwards produces the correct
+/// final result (no phantom re-runs affecting output).
+#[test]
+fn test_issue_1833_if_section_consistent_result() {
+    let (_, yaml) = run_code(
+        r#"_oxr: {str:} = {
+    metadata = {
+        name = "fastapi-gateway"
+    }
+    spec = {}
+}
+if _oxr.spec.values == Undefined:
+    if not _oxr.metadata.labels:
+        _namespace = "default_namespace"
+    else:
+        _namespace = _oxr.metadata.labels["crossplane.io/claim-namespace"]
+    _items = [{"namespace": _namespace}]
+else:
+    _items = []
+items = _items
+"#,
+    );
+    assert_eq!(
+        yaml,
+        r#"items:
+- namespace: default_namespace"#
+    );
+}
+
+#[test]
+fn test_edge_elif_chain_both_branches() {
+    // if/elif/else all assign the same variable; only the matching branch applies.
+    let (_, yaml) = run_code(
+        r#"mod = "n"
+_a = "base"
+if mod == "m":
+    _a = "m-branch"
+elif mod == "n":
+    _a = "n-branch"
+else:
+    _a = "else-branch"
+a = _a
+"#,
+    );
+    assert_eq!(yaml, "mod: 'n'\na: n-branch");
+}
+
+#[test]
+fn test_edge_pure_assign_both_branches_selfref_cond() {
+    // Self-referential condition, both branches assign (no later mutation):
+    // the if-branch is taken because `_x == 0` holds at entry.
+    let (_, yaml) = run_code(
+        r#"_x = 0
+if _x == 0:
+    _x = 5
+else:
+    _x = 9
+x = _x
+"#,
+    );
+    assert_eq!(yaml, "x: 5");
 }

@@ -258,12 +258,48 @@ impl<'ctx> Evaluator<'ctx> {
                 ast::Stmt::If(if_stmt) => {
                     let mut if_names: Vec<(String, AstIndex)> = vec![];
                     self.emit_setters_with(&if_stmt.body, body_map, true, &mut if_names, index);
+                    let mut or_else_names: Vec<(String, AstIndex)> = vec![];
+                    self.emit_setters_with(
+                        &if_stmt.orelse,
+                        body_map,
+                        true,
+                        &mut or_else_names,
+                        index,
+                    );
+                    // A variable assigned in both the if-branch and the else/elif is a
+                    // single conditional override: exactly one branch applies, selected
+                    // by the condition evaluated once at entry. Emitting a separate
+                    // setter per branch makes the backtracker apply both (the if-branch
+                    // mutation flips the else condition), and, for nested ifs, lets a
+                    // setter whose branch is not taken overrun its `stopped` marker into
+                    // later statements. Collapse both branches into a single setter
+                    // anchored at this if statement, which the walker evaluates once and
+                    // for which exactly one branch runs.
+                    let in_both: IndexSet<String> = if_names
+                        .iter()
+                        .map(|(n, _)| n.clone())
+                        .filter(|n| or_else_names.iter().any(|(m, _)| m == n))
+                        .collect();
                     if is_in_if {
-                        for (name, id) in &if_names {
+                        // Bubble a both-branch name once, anchored at this if statement,
+                        // so the enclosing setter stops after running the whole if.
+                        for name in &in_both {
+                            in_if_names.push((name.to_string(), stmt.id.clone()));
+                        }
+                        for (name, id) in if_names.iter().chain(or_else_names.iter()) {
+                            if in_both.contains(name) {
+                                continue;
+                            }
                             in_if_names.push((name.to_string(), id.clone()));
                         }
                     } else {
+                        for name in &in_both {
+                            add_stmt(name, i, &stmt.id, None, body_map, SetterKind::Normal);
+                        }
                         for (name, id) in &if_names {
+                            if in_both.contains(name) {
+                                continue;
+                            }
                             add_stmt(
                                 name,
                                 i,
@@ -273,21 +309,10 @@ impl<'ctx> Evaluator<'ctx> {
                                 SetterKind::If,
                             );
                         }
-                    }
-                    let mut or_else_names: Vec<(String, AstIndex)> = vec![];
-                    self.emit_setters_with(
-                        &if_stmt.orelse,
-                        body_map,
-                        true,
-                        &mut or_else_names,
-                        index,
-                    );
-                    if is_in_if {
                         for (name, id) in &or_else_names {
-                            in_if_names.push((name.to_string(), id.clone()));
-                        }
-                    } else {
-                        for (name, id) in &or_else_names {
+                            if in_both.contains(name) {
+                                continue;
+                            }
                             add_stmt(
                                 name,
                                 i,
@@ -356,6 +381,17 @@ impl<'ctx> Evaluator<'ctx> {
                                 scope.levels.insert(key.to_string(), next_level);
                             }
                             let n = setters.len();
+                            // `next_level` can exceed the number of setters when a
+                            // variable's own if-condition recursively resolves the same
+                            // variable more times than there are setters. Guard against
+                            // the `n - next_level` unsigned underflow (previously a panic)
+                            // and fall back to the default value.
+                            if next_level > n {
+                                let mut lazy_scopes = self.lazy_scopes.borrow_mut();
+                                let scope = lazy_scopes.get_mut(pkgpath).expect(INTERNAL_ERROR_MSG);
+                                scope.levels.insert(key.to_string(), level);
+                                return default;
+                            }
                             let index = n - next_level;
                             if index >= n {
                                 default
