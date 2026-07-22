@@ -612,9 +612,27 @@ fn pkg_exists_in_path(path: &str, pkgpath: &str, load_cache: &mut ParseLoadCache
     }
     let mut pathbuf = PathBuf::from(path);
     pkgpath.split('.').for_each(|s| pathbuf.push(s));
-    let exists = pathbuf.exists() || pathbuf.with_extension(KCL_FILE_EXTENSION).exists();
+    let exists = path_exists_or_file(&pathbuf)
+        || path_exists_or_file(&pathbuf.with_extension(KCL_FILE_EXTENSION));
     load_cache.pkg_exists_in_path.insert(cache_key, exists);
     exists
+}
+
+/// Check whether a path exists. On `wasm32-wasip1`, `Path::exists()` is
+/// unreliable for absolute paths that traverse preopens — the std
+/// implementation doesn't resolve them through the preopen table for
+/// metadata calls. Fall back to an actual read attempt (`read_dir` for
+/// dirs, `File::open` for files) which DOES go through wasi's `path_open`
+/// and honors the preopens.
+fn path_exists_or_file(path: &std::path::Path) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        std::fs::read_dir(path).is_ok() || std::fs::File::open(path).is_ok()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        path.exists()
+    }
 }
 
 /// Look for [`pkgpath`] in the current package's [`pkgroot`].
@@ -629,6 +647,13 @@ fn is_internal_pkg(
     pkg_path: &str,
     load_cache: &mut ParseLoadCache,
 ) -> Result<Option<PkgInfo>> {
+    // No internal pkg can exist without a pkg_root on disk — skip the
+    // probe. Avoids a bogus `get_pkg_kfile_list("", pkg_path)` call in
+    // cases (like inline `k_code_list` compilation) where main has no
+    // kcl.mod anchor.
+    if pkg_root.is_empty() {
+        return Ok(None);
+    }
     if pkg_exists_in_path(pkg_root, pkg_path, load_cache) {
         let fullpath = if pkg_name == kcl_ast::MAIN_PKG {
             pkg_path.to_string()
@@ -679,14 +704,19 @@ fn get_pkg_kfile_list(
     }
 
     let abspath = canonicalize_path_cached(pathbuf.as_path(), load_cache);
-    if abspath.exists() {
-        let k_files = get_dir_files(abspath.to_str().unwrap())?;
-        load_cache.pkg_kfile_list.insert(cache_key, k_files.clone());
-        return Ok(k_files);
+    if path_exists_or_file(abspath.as_path()) {
+        // Only a real directory enumerates k-files; if abspath resolves
+        // to a file (e.g. a `.k` mistakenly passed without extension)
+        // let the next branch handle it.
+        if std::fs::read_dir(abspath.as_path()).is_ok() {
+            let k_files = get_dir_files(abspath.to_str().unwrap())?;
+            load_cache.pkg_kfile_list.insert(cache_key, k_files.clone());
+            return Ok(k_files);
+        }
     }
 
     let as_k_path = format!("{}{}", abspath.display(), KCL_FILE_SUFFIX);
-    if std::path::Path::new(as_k_path.as_str()).exists() {
+    if path_exists_or_file(std::path::Path::new(as_k_path.as_str())) {
         let k_files = vec![as_k_path];
         load_cache.pkg_kfile_list.insert(cache_key, k_files.clone());
         return Ok(k_files);
@@ -698,7 +728,7 @@ fn get_pkg_kfile_list(
 
 /// Get file list in the directory.
 fn get_dir_files(dir: &str) -> Result<Vec<String>> {
-    if !std::path::Path::new(dir).exists() {
+    if !path_exists_or_file(std::path::Path::new(dir)) {
         return Ok(Vec::new());
     }
 
@@ -741,16 +771,29 @@ fn is_external_pkg(
     load_cache: &mut ParseLoadCache,
 ) -> Result<Option<PkgInfo>> {
     let pkg_name = parse_external_pkg_name(pkg_path)?;
-    let external_pkg_root = if let Some(root) = opts.package_maps.get(&pkg_name) {
-        PathBuf::from(root).join(KCL_MOD_FILE)
+    // Two resolution paths:
+    //
+    // 1. Caller registered the pkg explicitly via `opts.package_maps` —
+    //    e.g. an embedder that materialized the pkg to a known path
+    //    (possibly via WASI preopens on wasip1, where `Path::exists`
+    //    through absolute preopen paths is unreliable in std).
+    //    TRUST the caller: skip the .exists() probe, jump straight
+    //    to the pkg-root resolution below.
+    // 2. Fall back to `vendor_dirs`, where we do probe with
+    //    `.exists()` since the caller didn't declare anything.
+    let (external_pkg_root, explicit) = if let Some(root) = opts.package_maps.get(&pkg_name) {
+        (PathBuf::from(root).join(KCL_MOD_FILE), true)
     } else {
         match pkg_exists(&opts.vendor_dirs, pkg_path, load_cache) {
-            Some(path) => PathBuf::from(path).join(&pkg_name).join(KCL_MOD_FILE),
+            Some(path) => (
+                PathBuf::from(path).join(&pkg_name).join(KCL_MOD_FILE),
+                false,
+            ),
             None => return Ok(None),
         }
     };
 
-    if external_pkg_root.exists() {
+    if explicit || external_pkg_root.exists() {
         Ok(Some(match external_pkg_root.parent() {
             Some(root) => {
                 let abs_root = canonicalize_path_cached(root, load_cache)
